@@ -20,6 +20,8 @@
     fsType = "ntfs3";
     options = [
       "nofail"
+      # Retry on first access if the drive was not ready during boot.
+      "x-systemd.automount"
       "x-systemd.device-timeout=30s"
       "uid=1000"
       "gid=100"
