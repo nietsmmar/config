@@ -1,0 +1,663 @@
+#!/usr/bin/env bash
+
+set -uo pipefail
+
+device_url="${ALARM_LED_URL:-http://alarm.local}"
+device_broadcast="${ALARM_LED_BROADCAST:-192.168.0.255}"
+device_ip="${ALARM_LED_DEVICE_IP:-192.168.0.79}"
+
+usage() {
+  cat <<'EOF'
+Usage: alarm-led [--url URL] [command [arguments]]
+
+Commands:
+  tui                              Open the interactive terminal UI (default)
+  picker [brightness]              Open the interactive color picker
+  white [brightness]               Set true RGB white
+  hex HEX [brightness]             Set a wall-calibrated sRGB hex color
+  rgb R G B [brightness]           Set an RGB color
+  hsv H S V                        Set hue, saturation, and brightness
+  alarm HH:MM                      Set the next alarm at local time
+  clear                            Clear the alarm
+  off                              Turn the LEDs off
+  state                            Print device state as JSON
+  ambient [interval] [brightness]  Follow the active X11 monitor color
+
+Brightness and RGB/HSV values range from 0 to 255. Ambient mode defaults to
+one screen sample every three seconds at brightness 255. Press Ctrl-C to stop.
+
+The URL defaults to http://alarm.local and can also be set with ALARM_LED_URL.
+LAN broadcasts default to 192.168.0.255; override with ALARM_LED_BROADCAST.
+The controller IP defaults to 192.168.0.79; override with ALARM_LED_DEVICE_IP.
+EOF
+}
+
+fail() {
+  echo "alarm-led: $*" >&2
+  exit 1
+}
+
+is_byte() {
+  [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 0 && 10#$1 <= 255 ))
+}
+
+require_byte() {
+  is_byte "$2" || fail "$1 must be an integer from 0 to 255"
+}
+
+srgb_to_linear_rgb() {
+  perl -e '
+    use strict;
+    my @linear;
+    for my $byte (@ARGV) {
+      my $srgb = $byte / 255;
+      my $value = $srgb <= 0.04045
+        ? $srgb / 12.92
+        : (($srgb + 0.055) / 1.055) ** 2.4;
+      push @linear, int($value * 255 + 0.5);
+    }
+    print join(" ", @linear), "\n";
+  ' "$@"
+}
+
+calibrate_wall_rgb() {
+  perl -e '
+    use strict;
+    my ($red, $green, $blue) = @ARGV;
+    my $minimum = $red;
+    $minimum = $green if $green < $minimum;
+    $minimum = $blue if $blue < $minimum;
+    my $maximum = $red;
+    $maximum = $green if $green > $maximum;
+    $maximum = $blue if $blue > $maximum;
+
+    # Preserve neutral grays and white. For colored light, remove the neutral
+    # component that washes out on the wall, retain peak intensity, and tame
+    # the comparatively strong green channel on this strip.
+    if ($maximum != $minimum) {
+      my $chroma = $maximum - $minimum;
+      $red = int((($red - $minimum) * $maximum / $chroma) + 0.5);
+      $green = int((($green - $minimum) * $maximum / $chroma) + 0.5);
+      $blue = int((($blue - $minimum) * $maximum / $chroma) + 0.5);
+      # Match the warm yellow balance measured from the working web slider.
+      $green = int($green * 0.455 + 0.5);
+    }
+    print "$red $green $blue\n";
+  ' "$@"
+}
+
+hsv_to_srgb() {
+  perl -e '
+    use strict;
+    my ($hue, $saturation) = @ARGV;
+    my $s = $saturation / 255;
+    my $chroma = $s;
+    my $sector = ($hue % 360) / 60;
+    my $modulo_two = $sector - int($sector / 2) * 2;
+    my $x = $chroma * (1 - abs($modulo_two - 1));
+    my ($red, $green, $blue) = (0, 0, 0);
+
+    if ($sector < 1) { ($red, $green) = ($chroma, $x); }
+    elsif ($sector < 2) { ($red, $green) = ($x, $chroma); }
+    elsif ($sector < 3) { ($green, $blue) = ($chroma, $x); }
+    elsif ($sector < 4) { ($green, $blue) = ($x, $chroma); }
+    elsif ($sector < 5) { ($red, $blue) = ($x, $chroma); }
+    else { ($red, $blue) = ($chroma, $x); }
+
+    my $match = 1 - $chroma;
+    printf "%d %d %d\n",
+      int(($red + $match) * 255 + 0.5),
+      int(($green + $match) * 255 + 0.5),
+      int(($blue + $match) * 255 + 0.5);
+  ' "$@"
+}
+
+wall_rgb_from_srgb() {
+  local red green blue
+  read -r red green blue <<<"$(srgb_to_linear_rgb "$1" "$2" "$3")"
+  calibrate_wall_rgb "$red" "$green" "$blue"
+}
+
+wall_rgb_from_hue_saturation() {
+  local hue="$1"
+  local saturation="$2"
+  local red green blue
+
+  # Calibrate the fully saturated hue first, then mix in neutral white. Doing
+  # this after wall calibration keeps the saturation slider perceptually useful.
+  read -r red green blue <<<"$(hsv_to_srgb "$hue" 255)"
+  read -r red green blue <<<"$(wall_rgb_from_srgb "$red" "$green" "$blue")"
+  red=$(( (red * saturation + 255 * (255 - saturation) + 127) / 255 ))
+  green=$(( (green * saturation + 255 * (255 - saturation) + 127) / 255 ))
+  blue=$(( (blue * saturation + 255 * (255 - saturation) + 127) / 255 ))
+  printf '%d %d %d\n' "$red" "$green" "$blue"
+}
+
+udp_broadcast() {
+  perl -MSocket -e '
+    use strict;
+    my ($host, $port, $message) = @ARGV;
+    socket(my $socket, PF_INET, SOCK_DGRAM, getprotobyname("udp")) or die "$!\n";
+    setsockopt($socket, SOL_SOCKET, SO_BROADCAST, pack("i", 1)) or die "$!\n";
+    send($socket, "$message\n", 0, sockaddr_in($port, inet_aton($host)))
+      or die "$!\n";
+  ' "$device_broadcast" 4210 "$1"
+}
+
+udp_command() {
+  local command="$1"
+  local attempt
+  for attempt in 1 2 3; do
+    udp_broadcast "$command" || return 1
+    sleep 0.1
+  done
+}
+
+udp_request() (
+  local command="$1"
+
+  if perl -MSocket -MIO::Select -e '
+    use strict;
+    my ($host, $unicast_host, $port, $message) = @ARGV;
+    socket(my $socket, PF_INET, SOCK_DGRAM, getprotobyname("udp")) or die "$!\n";
+    setsockopt($socket, SOL_SOCKET, SO_BROADCAST, pack("i", 1)) or die "$!\n";
+    bind($socket, sockaddr_in(0, INADDR_ANY)) or die "$!\n";
+    my $destination = sockaddr_in($port, inet_aton($host));
+    my $unicast_destination = sockaddr_in($port, inet_aton($unicast_host));
+    my $select = IO::Select->new($socket);
+
+    for (1 .. 3) {
+      send($socket, "$message\n", 0, $unicast_destination) or die "$!\n";
+      send($socket, "$message\n", 0, $destination) or die "$!\n";
+      if ($select->can_read(0.5)) {
+        recv($socket, my $reply, 2048, 0);
+        $reply =~ s/[\r\n]+$//;
+        print "$reply\n";
+        exit 0;
+      }
+      select undef, undef, undef, 0.2;
+    }
+    exit 1;
+  ' "$device_broadcast" "$device_ip" 4210 "$command"; then
+    return 0
+  fi
+
+  echo "alarm-led: no broadcast reply on ${device_broadcast}:4210" >&2
+  return 1
+)
+
+set_rgb() {
+  local red="$1"
+  local green="$2"
+  local blue="$3"
+  local brightness="${4:-255}"
+
+  require_byte red "$red"
+  require_byte green "$green"
+  require_byte blue "$blue"
+  require_byte brightness "$brightness"
+
+  udp_command "SET RGB ${red} ${green} ${blue} ${brightness}" >/dev/null
+}
+
+set_hex() {
+  local hex="${1#\#}"
+  local brightness="${2:-255}"
+  local red green blue
+
+  [[ "$hex" =~ ^[[:xdigit:]]{6}$ ]] || \
+    fail "color must contain exactly six hexadecimal digits"
+  require_byte brightness "$brightness"
+
+  read -r red green blue <<<"$(wall_rgb_from_srgb \
+    "$((16#${hex:0:2}))" \
+    "$((16#${hex:2:2}))" \
+    "$((16#${hex:4:2}))")"
+  set_rgb "$red" "$green" "$blue" "$brightness"
+}
+
+render_slider() {
+  local label="$1"
+  local value="$2"
+  local width=32
+  local filled=$(( value * width / 255 ))
+  local empty=$(( width - filled ))
+
+  printf '%-11s [' "$label"
+  (( filled > 0 )) && printf '%*s' "$filled" '' | tr ' ' '='
+  (( empty > 0 )) && printf '%*s' "$empty" '' | tr ' ' '-'
+  printf '] %3d\n' "$value"
+}
+
+color_picker() (
+  local brightness="${1:-128}"
+  local hue_index=4
+  local saturation=255
+  local hue red green blue led_red led_green led_blue hex key sequence index
+  local -a palette_red palette_green palette_blue
+
+  require_byte brightness "$brightness"
+  for (( index = 0; index < 24; index++ )); do
+    read -r red green blue <<<"$(hsv_to_srgb "$((index * 15))" 255)"
+    palette_red[index]="$red"
+    palette_green[index]="$green"
+    palette_blue[index]="$blue"
+  done
+
+  trap 'printf "\033[0m\033[?25h\n"' EXIT
+  trap 'exit 130' INT TERM
+  printf '\033[?25l'
+
+  while true; do
+    hue=$(( hue_index * 15 ))
+    read -r red green blue <<<"$(hsv_to_srgb "$hue" "$saturation")"
+    read -r led_red led_green led_blue <<<"$(wall_rgb_from_hue_saturation "$hue" "$saturation")"
+    printf -v hex '%02x%02x%02x' "$red" "$green" "$blue"
+
+    # A single packet keeps previews responsive; Enter sends the reliable
+    # repeated command used by the rest of the controller.
+    udp_broadcast "SET RGB ${led_red} ${led_green} ${led_blue} ${brightness}" \
+      >/dev/null 2>&1 || true
+
+    printf '\033[2J\033[H'
+    echo 'Alarm LED — color picker'
+    echo
+    for (( index = 0; index < 24; index++ )); do
+      printf '\033[48;2;%d;%d;%dm  \033[0m' \
+        "${palette_red[index]}" "${palette_green[index]}" "${palette_blue[index]}"
+    done
+    printf '\n%*s^^\n\n' "$((hue_index * 2))" ''
+    printf 'Selected    \033[48;2;%d;%d;%dm          \033[0m  #%s  hue %3d°\n\n' \
+      "$red" "$green" "$blue" "$hex" "$hue"
+    render_slider Saturation "$saturation"
+    render_slider Brightness "$brightness"
+    printf '\nLED output  rgb(%d, %d, %d)\n' "$led_red" "$led_green" "$led_blue"
+    cat <<'EOF'
+
+←/→ or A/D   hue
+-/+ or J/K   saturation
+↑/↓ or W/S   brightness
+Enter        confirm
+Q or Esc     finish at current preview
+EOF
+
+    IFS= read -rsn1 key || break
+    if [[ "$key" == $'\e' ]]; then
+      sequence=''
+      IFS= read -rsn2 -t 0.05 sequence || true
+      case "$sequence" in
+        '[D') hue_index=$(( (hue_index + 23) % 24 )) ;;
+        '[C') hue_index=$(( (hue_index + 1) % 24 )) ;;
+        '[A') brightness=$(( brightness + 8 > 255 ? 255 : brightness + 8 )) ;;
+        '[B') brightness=$(( brightness - 8 < 0 ? 0 : brightness - 8 )) ;;
+        '') break ;;
+      esac
+      continue
+    fi
+
+    case "${key,,}" in
+      a) hue_index=$(( (hue_index + 23) % 24 )) ;;
+      d) hue_index=$(( (hue_index + 1) % 24 )) ;;
+      w) brightness=$(( brightness + 8 > 255 ? 255 : brightness + 8 )) ;;
+      s) brightness=$(( brightness - 8 < 0 ? 0 : brightness - 8 )) ;;
+      '['|'-'|j) saturation=$(( saturation - 16 < 0 ? 0 : saturation - 16 )) ;;
+      ']'|'+'|k) saturation=$(( saturation + 16 > 255 ? 255 : saturation + 16 )) ;;
+      q|'') break ;;
+    esac
+  done
+
+  udp_command "SET RGB ${led_red} ${led_green} ${led_blue} ${brightness}" >/dev/null
+)
+
+set_hsv() {
+  local hue="$1"
+  local saturation="$2"
+  local brightness="$3"
+
+  require_byte hue "$hue"
+  require_byte saturation "$saturation"
+  require_byte brightness "$brightness"
+
+  udp_command "SET HSV ${hue} ${saturation} ${brightness}" >/dev/null
+}
+
+set_alarm() {
+  local alarm_time="$1"
+  local now_epoch target_epoch minutes
+
+  [[ "$alarm_time" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || \
+    fail "alarm time must use 24-hour HH:MM format"
+
+  now_epoch="$(date +%s)"
+  target_epoch="$(date -d "today ${alarm_time}" +%s)" || fail "could not parse alarm time"
+  if (( target_epoch <= now_epoch )); then
+    target_epoch="$(date -d "tomorrow ${alarm_time}" +%s)" || fail "could not parse alarm time"
+  fi
+
+  minutes=$(( (target_epoch - now_epoch + 59) / 60 ))
+  udp_command "ALARM ${minutes}" >/dev/null
+}
+
+active_monitor_geometry() {
+  local geometry key value monitor
+  local active_window_id=0
+  local window_x='' window_y='' window_width='' window_height=''
+  local point_x='' point_y=''
+
+  if geometry="$(xdotool getactivewindow getwindowgeometry --shell 2>/dev/null)"; then
+    while IFS='=' read -r key value; do
+      case "$key" in
+        WINDOW) active_window_id="$value" ;;
+        X) window_x="$value" ;;
+        Y) window_y="$value" ;;
+        WIDTH) window_width="$value" ;;
+        HEIGHT) window_height="$value" ;;
+      esac
+    done <<<"$geometry"
+  fi
+
+  if [[ -n "$window_x" && -n "$window_y" && -n "$window_width" && -n "$window_height" ]]; then
+    point_x=$(( window_x + window_width / 2 ))
+    point_y=$(( window_y + window_height / 2 ))
+  elif geometry="$(xdotool getmouselocation --shell 2>/dev/null)"; then
+    while IFS='=' read -r key value; do
+      case "$key" in
+        X) point_x="$value" ;;
+        Y) point_y="$value" ;;
+      esac
+    done <<<"$geometry"
+  fi
+
+  [[ -n "$point_x" && -n "$point_y" ]] || return 1
+  monitor="$(xrandr --listactivemonitors | perl -e '
+    use strict;
+    my ($point_x, $point_y) = @ARGV;
+    my ($fallback, $selected);
+    while (<STDIN>) {
+      next unless /^\s*\d+:\s+(\S+)\s+(\d+)\/\d+x(\d+)\/\d+([+-]\d+)([+-]\d+)\s+(\S+)/;
+      my ($flags, $width, $height, $x, $y, $name) = ($1, $2, $3, $4, $5, $6);
+      my $row = "$name $width $height " . int($x) . " " . int($y);
+      $fallback = $row if !defined($fallback) || $flags =~ /\*/;
+      if ($point_x >= $x && $point_x < $x + $width &&
+          $point_y >= $y && $point_y < $y + $height) {
+        $selected = $row;
+        last;
+      }
+    }
+    print(($selected // $fallback // ""), "\n");
+  ' "$point_x" "$point_y")" || return 1
+  [[ -n "$monitor" ]] || return 1
+  printf '%s %s %s %s\n' \
+    "$monitor" "$active_window_id" "${window_width:-0}" "${window_height:-0}"
+}
+
+ambient() (
+  local interval="${1:-3}"
+  local brightness="${2:-255}"
+  local sampled_red sampled_green sampled_blue sample
+  local minimum maximum chroma hue saturation target_brightness
+  local fade_duration_ms monitor_geometry monitor_key previous_monitor_key=''
+  local monitor_name monitor_width monitor_height monitor_x monitor_y
+  local cleanup_step
+
+  [[ "$interval" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail "interval must be a positive number"
+  perl -e 'exit($ARGV[0] > 0 ? 0 : 1)' "$interval" || fail "interval must be greater than zero"
+  require_byte brightness "$brightness"
+  command -v ffmpeg >/dev/null || fail "ambient mode requires FFmpeg"
+  command -v xrandr >/dev/null || fail "ambient mode requires xrandr"
+  command -v xdotool >/dev/null || fail "ambient mode requires xdotool"
+  [[ -n "${DISPLAY:-}" ]] || fail "ambient mode requires an X11 DISPLAY"
+
+  fade_duration_ms="$(perl -e '
+    my $duration = int($ARGV[0] * 1500 + 0.5);
+    $duration = 100 if $duration < 100;
+    $duration = 10000 if $duration > 10000;
+    print $duration;
+  ' "$interval")"
+
+  ambient_cleanup() {
+    for cleanup_step in 1 2 3; do
+      udp_broadcast STOP >/dev/null 2>&1 || true
+      sleep 0.05
+    done
+    printf '\nAmbient mode stopped.\n'
+  }
+
+  trap 'exit 0' INT TERM
+  trap ambient_cleanup EXIT
+
+  echo "Ambient mode takes one active-monitor snapshot every ${interval} seconds."
+  echo "No continuous screen capture runs; the ESP32 fades locally at 50 FPS."
+  echo "Press Ctrl-C to stop."
+  while true; do
+    monitor_geometry="$(active_monitor_geometry)" || fail "could not determine the active monitor"
+    read -r monitor_name monitor_width monitor_height monitor_x monitor_y _ <<<"$monitor_geometry"
+    [[ -n "$monitor_name" ]] || fail "could not determine the active monitor"
+    monitor_key="${monitor_name}:${monitor_width}x${monitor_height}+${monitor_x},${monitor_y}"
+    if [[ "$monitor_key" != "$previous_monitor_key" ]]; then
+      printf '\nActive monitor: %s (%dx%d+%d,%d)\n' \
+        "$monitor_name" "$monitor_width" "$monitor_height" "$monitor_x" "$monitor_y"
+      previous_monitor_key="$monitor_key"
+    fi
+
+    sample="$(
+      ffmpeg \
+        -nostdin \
+        -loglevel error \
+        -f x11grab \
+        -framerate 1 \
+        -video_size "${monitor_width}x${monitor_height}" \
+        -draw_mouse 0 \
+        -i "${DISPLAY}+${monitor_x},${monitor_y}" \
+        -frames:v 1 \
+        -vf 'scale=1:1:flags=area' \
+        -f rawvideo \
+        -pix_fmt rgb24 \
+        pipe:1 \
+        2>/dev/null |
+        od -An -v -tu1 -w3
+    )" || fail "could not capture the active monitor"
+    read -r sampled_red sampled_green sampled_blue <<<"$sample"
+    [[ "$sampled_red" =~ ^[0-9]+$ && "$sampled_green" =~ ^[0-9]+$ && "$sampled_blue" =~ ^[0-9]+$ ]] || \
+      fail "could not read the average active-monitor color"
+
+    maximum="$sampled_red"
+    (( sampled_green > maximum )) && maximum="$sampled_green"
+    (( sampled_blue > maximum )) && maximum="$sampled_blue"
+    minimum="$sampled_red"
+    (( sampled_green < minimum )) && minimum="$sampled_green"
+    (( sampled_blue < minimum )) && minimum="$sampled_blue"
+    chroma=$(( maximum - minimum ))
+
+    if (( chroma == 0 || maximum == 0 )); then
+      hue=0
+      saturation=0
+    elif (( maximum == sampled_red )); then
+      hue=$(( 43 * (sampled_green - sampled_blue) / chroma ))
+      saturation=$(( chroma * 255 / maximum ))
+    elif (( maximum == sampled_green )); then
+      hue=$(( 85 + 43 * (sampled_blue - sampled_red) / chroma ))
+      saturation=$(( chroma * 255 / maximum ))
+    else
+      hue=$(( 171 + 43 * (sampled_red - sampled_green) / chroma ))
+      saturation=$(( chroma * 255 / maximum ))
+    fi
+    hue=$(( (hue % 256 + 256) % 256 ))
+    target_brightness=$(( (maximum * brightness + 127) / 255 ))
+
+    udp_broadcast "HSV ${hue} ${saturation} ${target_brightness} ${fade_duration_ms}" \
+      >/dev/null
+    printf '\rScreen RGB: %3d %3d %3d  HSV: %3d %3d  Brightness: %3d  Fade: %4d ms' \
+      "$sampled_red" "$sampled_green" "$sampled_blue" \
+      "$hue" "$saturation" "$target_brightness" "$fade_duration_ms"
+    sleep "$interval"
+  done
+)
+
+print_state() {
+  local state
+  if ! state="$(udp_request STATE 2>/dev/null)"; then
+    echo "Device state unavailable. Has the updated firmware been flashed?"
+    return
+  fi
+
+  if command -v jq >/dev/null; then
+    jq -r '
+      "Mode:       \(.mode)\n" +
+      "Color:      rgb(\(.color.r), \(.color.g), \(.color.b))\n" +
+      "Brightness: \(.brightness)\n" +
+      if .alarmSet then
+        "Alarm:      " + ((.alarmRemainingSeconds / 60 | ceil) | tostring) + " minutes remaining"
+      else
+        "Alarm:      not set"
+      end
+    ' <<<"$state"
+  else
+    echo "$state"
+  fi
+}
+
+prompt_byte() {
+  local label="$1"
+  local default_value="$2"
+  local value
+
+  read -r -p "${label} [${default_value}]: " value
+  value="${value:-$default_value}"
+  require_byte "$label" "$value"
+  printf '%s' "$value"
+}
+
+prompt_rgb() {
+  local hex brightness
+  read -r -p "Hex color [ffffff]: #" hex
+  hex="${hex:-ffffff}"
+  [[ "$hex" =~ ^[[:xdigit:]]{6}$ ]] || fail "color must contain exactly six hexadecimal digits"
+  brightness="$(prompt_byte Brightness 255)"
+
+  set_hex "$hex" "$brightness"
+}
+
+tui() {
+  local choice alarm_time hue saturation brightness interval
+
+  while true; do
+    printf '\033[2J\033[H'
+    echo "Alarm LED — ${device_url}"
+    echo ""
+    print_state
+    cat <<'EOF'
+
+  [w] Bright white      [c] Color picker
+  [e] Enter hex color   [h] Enter HSV values
+  [o] Turn off
+  [a] Set alarm         [x] Clear alarm
+  [m] Ambient screen    [r] Refresh
+  [q] Quit
+EOF
+    read -r -p "> " choice
+
+    case "${choice,,}" in
+      w)
+        brightness="$(prompt_byte Brightness 255)"
+        set_rgb 255 255 255 "$brightness"
+        ;;
+      c)
+        color_picker
+        ;;
+      e)
+        prompt_rgb
+        ;;
+      h)
+        hue="$(prompt_byte Hue 0)"
+        saturation="$(prompt_byte Saturation 255)"
+        brightness="$(prompt_byte Brightness 255)"
+        set_hsv "$hue" "$saturation" "$brightness"
+        ;;
+      o)
+        udp_command OFF >/dev/null
+        ;;
+      a)
+        read -r -p "Alarm time (HH:MM): " alarm_time
+        set_alarm "$alarm_time"
+        ;;
+      x)
+        udp_command CLEAR >/dev/null
+        ;;
+      m)
+        read -r -p "Update interval in seconds [3]: " interval
+        interval="${interval:-3}"
+        brightness="$(prompt_byte Brightness 255)"
+        ambient "$interval" "$brightness"
+        ;;
+      r|"")
+        ;;
+      q)
+        return
+        ;;
+      *)
+        echo "Unknown choice: $choice"
+        sleep 1
+        ;;
+    esac
+  done
+}
+
+if [[ "${1:-}" == "--url" ]]; then
+  (( $# >= 2 )) || fail "--url needs a value"
+  device_url="$2"
+  shift 2
+fi
+
+command_name="${1:-tui}"
+if (( $# > 0 )); then
+  shift
+fi
+
+case "$command_name" in
+  tui)
+    tui
+    ;;
+  picker)
+    (( $# <= 1 )) || fail "picker expects [brightness]"
+    color_picker "${1:-128}"
+    ;;
+  white)
+    set_rgb 255 255 255 "${1:-255}"
+    ;;
+  hex)
+    (( $# >= 1 && $# <= 2 )) || fail "hex expects HEX [brightness]"
+    set_hex "$1" "${2:-255}"
+    ;;
+  rgb)
+    (( $# >= 3 && $# <= 4 )) || fail "rgb expects R G B [brightness]"
+    set_rgb "$1" "$2" "$3" "${4:-255}"
+    ;;
+  hsv)
+    (( $# == 3 )) || fail "hsv expects H S V"
+    set_hsv "$1" "$2" "$3"
+    ;;
+  alarm)
+    (( $# == 1 )) || fail "alarm expects HH:MM"
+    set_alarm "$1"
+    ;;
+  clear)
+    udp_command CLEAR >/dev/null
+    ;;
+  off)
+    udp_command OFF >/dev/null
+    ;;
+  state)
+    udp_request STATE
+    ;;
+  ambient)
+    ambient "${1:-3}" "${2:-255}"
+    ;;
+  -h|--help|help)
+    usage
+    ;;
+  *)
+    usage >&2
+    fail "unknown command: $command_name"
+    ;;
+esac

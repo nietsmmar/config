@@ -41,6 +41,7 @@ alias ka="killall"
 alias shut="sudo shutdown -h 0"
 
 alias timer="$CONFIG/scripts/timer"
+alias al="$CONFIG/scripts/alarm-led"
 
 alias se="$CONFIG/scripts/docsearch $HOME/docs"
 

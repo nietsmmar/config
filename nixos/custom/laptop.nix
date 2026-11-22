@@ -1,7 +1,10 @@
 { config, pkgs, lib, ... }:
 
 {
-  imports = [ ../services/ausschreibung-monitor.nix ];
+  imports = [
+    ../services/ausschreibung-monitor.nix
+    ../services/phd-monitor.nix
+  ];
 
   services.lakers-radar.enable = true;
 
