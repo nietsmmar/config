@@ -1,5 +1,36 @@
 { pkgs, ... }:
 
+let
+  photoDriveMountPoint = "/mnt/foto-filme-2tb";
+
+  # Qsync must never use the empty mount-point directory on the system disk
+  # when the photo drive failed to mount. Accessing the path also triggers the
+  # systemd automount before the mountpoint check.
+  qsyncWithPhotoDrive = pkgs.writeShellScript "qsync-with-photo-drive" ''
+    ${pkgs.coreutils}/bin/stat ${photoDriveMountPoint}/. >/dev/null 2>&1 || true
+
+    if ! ${pkgs.util-linux}/bin/mountpoint --quiet ${photoDriveMountPoint}; then
+      ${pkgs.libnotify}/bin/notify-send --urgency=critical \
+        "Qsync nicht gestartet" \
+        "Das Laufwerk FOTO_FILME_2TB ist nicht eingehängt."
+      exit 1
+    fi
+
+    exec ${pkgs.qsync}/bin/qsync
+  '';
+
+  qsyncAutostart = pkgs.writeText "QNAPQsyncClient.desktop" ''
+    [Desktop Entry]
+    Type=Application
+    Name=Qsync
+    Comment=Qsync nur mit eingehängtem Foto-Laufwerk starten
+    Exec=${qsyncWithPhotoDrive}
+    Icon=${pkgs.qsync}/share/pixmaps/Qsync.png
+    Terminal=false
+    X-GNOME-Autostart-enabled=true
+  '';
+in
+
 {
   # This host intentionally does not import ../configuration.nix: that module
   # contains xunil's user, i3 setup, development tools and personal services.
@@ -173,6 +204,7 @@
     tesseract
     kitty
     zsh
+    eza
     fzf
     fd
     bat
@@ -199,10 +231,8 @@
     })
   ];
 
-  # Start Qsync when Andreas logs into Cinnamon. The internal data drives are
-  # mounted during boot, before the graphical login session starts.
-  environment.etc."xdg/autostart/QNAPQsyncClient.desktop".source =
-    "${pkgs.qsync}/share/applications/QNAPQsyncClient.desktop";
+  # Start Qsync only after the photo drive was mounted successfully.
+  environment.etc."xdg/autostart/QNAPQsyncClient.desktop".source = qsyncAutostart;
 
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
   nix.gc = {

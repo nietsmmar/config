@@ -1,5 +1,5 @@
-alias l="exa -la"
-alias ls="exa -l"
+alias l="eza -la"
+alias ls="eza -l"
 alias dlc="$CONFIG/scripts/copyLastDownload.sh"
 alias e="$CONFIG/scripts/runEmacsClientInPwd.sh"
 
