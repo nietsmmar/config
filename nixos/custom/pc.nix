@@ -55,6 +55,13 @@
     package = config.boot.kernelPackages.nvidiaPackages.legacy_580;
   };
 
+  # Steam is only needed on the desktop.
+  programs.steam = {
+    enable = true;
+    remotePlay.openFirewall = true; # Open ports in the firewall for Steam Remote Play
+    dedicatedServer.openFirewall = true; # Open ports in the firewall for Source Dedicated Server
+  };
+
   # graphics
   # Enable OpenGL
   hardware.graphics = {
