@@ -30,6 +30,7 @@
   # Use 6.12 LTS kernel — more stable than 6.18, avoids SLUB alloc_tagging bug
   # causing disk I/O stalls and hard freezes on LUKS-encrypted drives.
   boot.kernelPackages = pkgs.linuxPackages_6_12;
+  boot.extraModulePackages = [ config.boot.kernelPackages.acpi_call ];
 
   # Prevent xe (newer Intel GPU driver) from loading alongside i915.
   # Both were loading for the same Alder Lake P iGPU, causing potential
@@ -176,31 +177,77 @@
     libva-utils # VA-API diagnostic tool
   ];
 
-  # Reset GSM modem after resume from suspend to clear the device-id mismatch.
-  # Waits up to 2 minutes for ModemManager to detect the modem naturally,
-  # using mmcli -L to find any modem rather than assuming index 0.
-  systemd.services.modem-resume-reset = {
-    description = "Reset GSM modem after resume from suspend";
-    after = [ "suspend.target" "hibernate.target" "hybrid-sleep.target" ];
-    wantedBy = [ "suspend.target" "hibernate.target" "hybrid-sleep.target" ];
-    serviceConfig = {
-      Type = "oneshot";
-      TimeoutStartSec = 150;
-      ExecStart = pkgs.writeShellScript "modem-reset" ''
-        for i in $(seq 1 60); do
-          sleep 2
-          modem=$(${pkgs.modemmanager}/bin/mmcli -L 2>/dev/null \
-            | grep -oE '/org/freedesktop/ModemManager1/Modem/[0-9]+' \
-            | head -1)
-          if [ -n "$modem" ]; then
-            ${pkgs.modemmanager}/bin/mmcli -m "$modem" --reset
+  systemd.services.modem-resume-reset =
+    let
+      sleepTargets = [ "suspend.target" "hibernate.target" "hybrid-sleep.target" "suspend-then-hibernate.target" ];
+    in
+    {
+      description = "Recover the Quectel EM05-G if it disappears after resume";
+      after = sleepTargets;
+      wantedBy = sleepTargets;
+      path = [ pkgs.kmod pkgs.networkmanager ];
+      serviceConfig = {
+        Type = "oneshot";
+        TimeoutStartSec = 150;
+      };
+      script = ''
+        set -eu
+
+        modem_present() {
+          grep -qs '^PRODUCT=2c7c/30a/' /sys/bus/usb/devices/*/uevent
+        }
+
+        # USB may disconnect and reconnect during normal resume.
+        sleep 40
+        if modem_present; then
+          exit 0
+        fi
+
+        wwan=$(LC_ALL=C nmcli -g WWAN radio)
+        case "$wwan" in
+          disabled) exit 0 ;;
+          enabled) ;;
+          *) echo "Unexpected NetworkManager WWAN state: $wwan" >&2; exit 1 ;;
+        esac
+        for radio in /sys/class/rfkill/rfkill*; do
+          if [[ -f "$radio/name" && $(<"$radio/name") == tpacpi_wwan_sw && $(<"$radio/state") != 1 ]]; then
             exit 0
           fi
         done
-        echo "modem not found after 120s" >&2
+
+        # Lenovo exposes this reset resource only on the configured WWAN slot.
+        if [[ $(</sys/class/dmi/id/product_version) != "ThinkPad L14 Gen 3" ]] ||
+           ! grep -Fxqs '\_SB_.PC00.RP04.PXSX.MRST' /sys/bus/acpi/devices/LNXPOWER:*/path; then
+          echo "Could not identify the ThinkPad WWAN reset resource" >&2
+          exit 1
+        fi
+
+        if [[ ! -e /proc/acpi/call ]]; then
+          modprobe acpi_call
+          trap 'rmmod acpi_call' EXIT
+        fi
+        if modem_present; then
+          exit 0
+        fi
+
+        echo "Quectel EM05-G missing after resume; resetting the WWAN slot"
+        printf '%s\n' '\_SB.PC00.RP04.PXSX.MRST._RST' > /proc/acpi/call
+        result=$(tr -d '\000' < /proc/acpi/call)
+        if [[ "$result" != 0x0 ]]; then
+          echo "WWAN firmware reset returned: $result" >&2
+          exit 1
+        fi
+
+        for ((i = 0; i < 30; i++)); do
+          sleep 2
+          if modem_present; then
+            echo "Quectel EM05-G is back on USB"
+            exit 0
+          fi
+        done
+        echo "Quectel EM05-G still missing 60 seconds after firmware reset" >&2
         exit 1
       '';
     };
-  };
 
 }
