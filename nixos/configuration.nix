@@ -336,6 +336,7 @@
       zsh
       telegram-desktop
       gcc
+      python3
       vscode
       spotify
       arandr
