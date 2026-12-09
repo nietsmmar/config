@@ -72,6 +72,9 @@ bindsym $alt+Shift+Q kill
 # start dmenu (a program launcher)
 bindsym $super+d exec dmenu_run
 
+# Finish starting the login keyring before apps request credentials.
+exec --no-startup-id /run/wrappers/bin/gnome-keyring-daemon --start --components=secrets
+
 # start NetworkManager
 exec --no-startup-id nm-applet
 exec --no-startup-id dconf load / < $HOME/dev/config/dconf/settings.ini
