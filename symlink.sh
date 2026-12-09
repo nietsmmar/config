@@ -19,6 +19,9 @@ function make_symlink {
 }
 
 make_symlink i3/config .i3/config
+if [[ $(hostname) == laptop ]]; then
+    make_symlink screenlayout/wait-for-dock.sh .config/autorandr/predetect.d/wait-for-dock
+fi
 make_symlink i3/i3status.conf .config/i3status/config
 make_symlink bash/bashrc .bashrc
 make_symlink kitty/kitty.conf .config/kitty/kitty.conf
