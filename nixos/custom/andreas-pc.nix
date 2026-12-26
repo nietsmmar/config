@@ -185,6 +185,7 @@ in
     google-chrome
     vlc
     rhythmbox
+    brasero
     flameshot
     masterpdfeditor4
     pdfarranger
